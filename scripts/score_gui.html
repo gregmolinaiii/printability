@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gyroid printability</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --ink: #1c1915;
+      --muted: #5c564c;
+      --line: #d9d3c7;
+      --paper: #f6f3ec;
+      --card: #fffdf8;
+      --teal: #0c5c56;
+      --teal-ink: #f4fffd;
+      --warn: #8a4b12;
+      --warn-bg: #fff4e8;
+      --bad: #8d1d1d;
+      --bad-bg: #fdecec;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.45 "Segoe UI", system-ui, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 64px; }
+    h1 { font-size: 1.7rem; font-weight: 650; letter-spacing: -0.02em; margin: 0 0 6px; }
+    .lede { margin: 0 0 22px; color: var(--muted); max-width: 68ch; }
+    .layout {
+      display: grid;
+      grid-template-columns: minmax(300px, 460px) minmax(0, 1fr);
+      gap: 22px;
+      align-items: start;
+    }
+    form, .stage {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      padding: 18px;
+    }
+    fieldset { border: 0; margin: 16px 0 0; padding: 0; }
+    legend { font-weight: 650; margin-bottom: 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    label { display: flex; flex-direction: column; gap: 4px; font-size: 0.86rem; color: var(--muted); }
+    input, select {
+      font: inherit;
+      color: var(--ink);
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 8px 10px;
+      width: 100%;
+    }
+    input:focus, select:focus { outline: 2px solid var(--teal); border-color: transparent; }
+    .printers, .modes { display: flex; gap: 8px; }
+    .printers button { flex: 1; }
+    .printers button[aria-pressed="true"] { background: var(--teal); color: var(--teal-ink); border-color: transparent; }
+    .check { flex-direction: row; align-items: center; gap: 8px; color: var(--ink); margin-top: 10px; }
+    .check input { width: auto; }
+    .hint { margin: 8px 0 0; color: var(--muted); font-size: 0.86rem; }
+    .actions { margin-top: 16px; }
+    button {
+      font: inherit;
+      border-radius: 9px;
+      padding: 9px 14px;
+      border: 1px solid var(--line);
+      background: transparent;
+      color: var(--ink);
+      cursor: pointer;
+    }
+    button.primary { background: var(--teal); color: var(--teal-ink); border-color: transparent; }
+    button:disabled { opacity: 0.55; cursor: progress; }
+    .stage { min-height: 360px; }
+    .scores { display: flex; gap: 18px; align-items: flex-end; }
+    .score-num { font-size: 2.4rem; font-weight: 650; letter-spacing: -0.03em; line-height: 1; }
+    .score-num.neg { color: var(--bad); }
+    .score-num.pos { color: var(--teal); }
+    .score-label { color: var(--muted); font-size: 0.86rem; }
+    .reason { margin: 12px 0; }
+    .banner { border-radius: 8px; padding: 10px 12px; margin: 8px 0; background: var(--warn-bg); color: var(--warn); }
+    .banner.bad { background: var(--bad-bg); color: var(--bad); }
+    svg { width: 100%; height: 220px; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
+    dl { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; margin: 12px 0 0; }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    .tag {
+      display: inline-block;
+      margin-left: 6px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      background: var(--teal);
+      color: var(--teal-ink);
+      font-size: 0.72rem;
+      letter-spacing: 0.01em;
+    }
+    .dose { margin: 8px 0 0; color: var(--ink); font-size: 0.92rem; }
+    @media (max-width: 800px) { .layout { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Gyroid printability</h1>
+    <p class="lede">Score one STL for a Form 4 or Form 4L job. Negative is difficult, positive is easy, and zero is a limit: the layer height, or a cure depth equal to that layer. Fields marked Required must be filled.</p>
+    <div class="layout">
+      <form id="form">
+        <fieldset>
+          <legend>Geometry</legend>
+          <label>STL file <span class="tag">Required</span><input name="stl" type="file" accept=".stl" required></label>
+          <p class="hint">Wall thickness and the throat are measured on the mesh.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Printer</legend>
+          <div class="printers" role="group" aria-label="Printer">
+            <button type="button" data-printer="form4" aria-pressed="true">Form 4</button>
+            <button type="button" data-printer="form4l" aria-pressed="false">Form 4L</button>
+          </div>
+          <p class="hint" id="printer-hint">Build volume 200 × 125 × 210 mm. Vat maximum 500 mL.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Job</legend>
+          <div class="grid2">
+            <label>Layer height (mm) <span class="tag">Required</span><input name="layerMm" type="number" min="0.001" step="any" value="0.05" required></label>
+            <label>Early layers<input name="earlyLayers" type="number" min="0" step="1" value="0"></label>
+          </div>
+          <div class="grid3" style="margin-top:10px">
+            <label>Build +Z
+              <select name="axis">
+                <option value="z" selected>Model Z</option>
+                <option value="x">Model X</option>
+                <option value="y">Model Y</option>
+              </select>
+            </label>
+            <label>Copies<input name="copies" type="number" min="1" step="1" value="1" required></label>
+            <label>Gap (mm)<input name="gapMm" type="number" min="0" step="any" value="5" required></label>
+          </div>
+          <label class="check"><input name="raft" type="checkbox"> Print on a raft</label>
+          <div id="early-row" hidden style="margin-top:10px">
+            <label>Early cure-depth ratio <span class="tag">Required</span><input name="earlyRatio" type="number" min="0" step="any"></label>
+            <p class="dose" id="early-dose"></p>
+          </div>
+          <p class="hint">Zero early layers uses the body exposure on every layer. A raft is one layer thick and has no touch tips. Plate area is calculated from the STL.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Resin</legend>
+          <div class="grid2">
+            <label>Ec <span class="tag">Required</span><input name="ec" type="number" min="0" step="any" required></label>
+            <label>Dp (mm) <span class="tag">Required</span><input name="dpMm" type="number" min="0" step="any" required></label>
+            <label>Curve temperature (°C) <span class="tag">Required</span><input name="curveC" type="number" step="any" value="22" required></label>
+            <label>Cure-depth ratio <span class="tag">Required</span><input name="cureRatio" type="number" min="0" step="any" required></label>
+          </div>
+          <p class="dose" id="dose">Exposure is calculated from Ec, Dp, and the cure-depth ratio.</p>
+          <p class="hint">A ratio of 1 cures exactly one layer. The dose is used only when the resin temperature matches the curve temperature.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Vat and room</legend>
+          <div class="grid2">
+            <label>Vat volume (mL) <span class="tag">Required</span><input name="vatMl" type="number" min="0" step="any" value="400" required></label>
+            <label>Ambient (°C) <span class="tag">Required</span><input name="ambientC" type="number" step="any" value="22" required></label>
+            <label>Resin temperature (°C) <span class="tag">Required</span><input name="resinC" type="number" step="any" value="30" required></label>
+          </div>
+          <p class="hint">The vat is the whole resin supply. If the job needs more than that volume, the print score is −1.</p>
+        </fieldset>
+
+        <fieldset>
+          <legend>Optional</legend>
+          <div class="grid2">
+            <label>Viscosity at 25 °C (cP)<input name="viscosityCp" type="number" min="0" step="any"></label>
+            <label>Humidity (%)<input name="humidityPct" type="number" min="0" max="100" step="any"></label>
+          </div>
+          <p class="hint">Blank stays blank. Humidity is recorded and does not move the number. Viscosity does not change the wall or the cure depth.</p>
+        </fieldset>
+
+        <div class="actions">
+          <button class="primary" id="score" type="submit">Score</button>
+        </div>
+      </form>
+
+      <section class="stage" aria-live="polite">
+        <h2>Score</h2>
+        <p class="status" id="status">Load an STL and score the job.</p>
+        <div id="result"></div>
+      </section>
+    </div>
+  </main>
+  <script>
+    const form = document.getElementById("form");
+    const statusEl = document.getElementById("status");
+    const result = document.getElementById("result");
+    const scoreBtn = document.getElementById("score");
+    const earlyRow = document.getElementById("early-row");
+    const printerHint = document.getElementById("printer-hint");
+    const doseEl = document.getElementById("dose");
+    const earlyDoseEl = document.getElementById("early-dose");
+    let printer = "form4";
+
+    const printerCopy = {
+      form4: "Build volume 200 × 125 × 210 mm. Vat maximum 500 mL. Recommended fill 300–500 mL.",
+      form4l: "Build volume 353 × 196 × 350 mm. Starting fill about 1 L. No published maximum fill line."
+    };
+
+    document.querySelectorAll("[data-printer]").forEach((button) => {
+      button.addEventListener("click", () => {
+        printer = button.dataset.printer;
+        document.querySelectorAll("[data-printer]").forEach((other) => {
+          other.setAttribute("aria-pressed", other === button ? "true" : "false");
+        });
+        printerHint.textContent = printerCopy[printer];
+      });
+    });
+
+    function exposureFor(ratio) {
+      const ec = Number(form.elements.ec.value);
+      const dp = Number(form.elements.dpMm.value);
+      const layer = Number(form.elements.layerMm.value);
+      const value = Number(ratio);
+      if (!(ec > 0) || !(dp > 0) || !(layer > 0) || !(value > 0)) return null;
+      const depth = value * layer;
+      return { depth, exposure: ec * Math.exp(depth / dp) };
+    }
+
+    function refreshDose() {
+      const body = exposureFor(form.elements.cureRatio.value);
+      doseEl.textContent = body
+        ? `Body exposure ${body.exposure.toPrecision(4)} (same units as Ec). Cure depth ${body.depth.toFixed(3)} mm.`
+        : "Exposure is calculated from Ec, Dp, and the cure-depth ratio.";
+      const count = Number(form.elements.earlyLayers.value || 0);
+      const showEarly = count > 0;
+      earlyRow.hidden = !showEarly;
+      form.elements.earlyRatio.required = showEarly;
+      if (!showEarly) {
+        earlyDoseEl.textContent = "";
+        return;
+      }
+      const early = exposureFor(form.elements.earlyRatio.value);
+      earlyDoseEl.textContent = early
+        ? `Early exposure ${early.exposure.toPrecision(4)}. Cure depth ${early.depth.toFixed(3)} mm.`
+        : "The early cure-depth ratio sets the dose on the first layers.";
+    }
+
+    ["ec", "dpMm", "layerMm", "cureRatio", "earlyLayers", "earlyRatio"].forEach((name) => {
+      form.elements[name].addEventListener("input", refreshDose);
+    });
+    refreshDose();
+
+    function blankNumber(name) {
+      const value = form.elements[name].value.trim();
+      return value === "" ? null : Number(value);
+    }
+
+    function fileToBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const text = String(reader.result);
+          resolve(text.slice(text.indexOf(",") + 1));
+        };
+        reader.onerror = () => reject(new Error("The STL could not be read."));
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function signed(value) {
+      if (value === null || value === undefined) return "—";
+      const number = Number(value);
+      const text = (number > 0 ? "+" : "") + number.toFixed(2);
+      const tone = number < 0 ? "neg" : "pos";
+      return `<div class="score-num ${tone}">${text}</div>`;
+    }
+
+    function plot(layers, worstZ) {
+      const scored = layers.filter((layer) => layer.score !== null);
+      if (!scored.length) return "";
+      const width = 520;
+      const height = 220;
+      const pad = 28;
+      const minZ = scored[0].zMm;
+      const maxZ = scored[scored.length - 1].zMm || minZ + 1;
+      const xOf = (z) => pad + ((z - minZ) / (maxZ - minZ || 1)) * (width - pad * 2);
+      const yOf = (s) => pad + (1 - (s + 1) / 2) * (height - pad * 2);
+      const line = scored.map((layer, index) => `${index ? "L" : "M"}${xOf(layer.zMm).toFixed(1)},${yOf(layer.score).toFixed(1)}`).join(" ");
+      const zero = yOf(0);
+      let mark = "";
+      if (worstZ !== null && worstZ !== undefined) {
+        const hit = scored.reduce((best, layer) => Math.abs(layer.zMm - worstZ) < Math.abs(best.zMm - worstZ) ? layer : best, scored[0]);
+        mark = `<circle cx="${xOf(hit.zMm).toFixed(1)}" cy="${yOf(hit.score).toFixed(1)}" r="4" fill="#8d1d1d"></circle>`;
+      }
+      return `<svg viewBox="0 0 ${width} ${height}" role="img" aria-label="Difficulty of each layer">
+        <line x1="${pad}" y1="${zero}" x2="${width - pad}" y2="${zero}" stroke="#d9d3c7"></line>
+        <text x="${pad}" y="16" fill="#5c564c" font-size="12">+1 easy</text>
+        <text x="${pad}" y="${height - 8}" fill="#5c564c" font-size="12">−1 difficult</text>
+        <path d="${line}" fill="none" stroke="#0c5c56" stroke-width="2"></path>
+        ${mark}
+      </svg>`;
+    }
+
+    function listItem(label, value, unit) {
+      if (value === null || value === undefined) return "";
+      return `<dt>${label}</dt><dd>${value}${unit || ""}</dd>`;
+    }
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      const file = form.elements.stl.files[0];
+      if (!file) return;
+      scoreBtn.disabled = true;
+      statusEl.textContent = "Scoring the job…";
+      result.innerHTML = "";
+      try {
+        const stlBase64 = await fileToBase64(file);
+        const payload = {
+          stlBase64,
+          printer,
+          layerMm: Number(form.elements.layerMm.value),
+          axis: form.elements.axis.value,
+          copies: Number(form.elements.copies.value),
+          gapMm: Number(form.elements.gapMm.value),
+          raft: form.elements.raft.checked,
+          earlyLayers: Number(form.elements.earlyLayers.value || 0),
+          earlyRatio: blankNumber("earlyRatio"),
+          ec: Number(form.elements.ec.value),
+          dpMm: Number(form.elements.dpMm.value),
+          curveC: Number(form.elements.curveC.value),
+          cureRatio: Number(form.elements.cureRatio.value),
+          viscosityCp: blankNumber("viscosityCp"),
+          vatMl: Number(form.elements.vatMl.value),
+          ambientC: Number(form.elements.ambientC.value),
+          resinC: Number(form.elements.resinC.value),
+          humidityPct: blankNumber("humidityPct")
+        };
+        const response = await fetch("/api/score", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload)
+        });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.error || "The score failed.");
+        statusEl.textContent = "Scored.";
+        const measures = body.measures || {};
+        const notes = (body.notes || []).map((note) => `<div class="banner">${note}</div>`).join("");
+        result.innerHTML = `
+          <div class="scores">
+            <div><div class="score-label">Print</div>${signed(body.printScore)}</div>
+            <div><div class="score-label">Removal</div>${signed(body.removalScore)}</div>
+          </div>
+          <p class="reason">${body.printReason || ""}</p>
+          ${body.removalReason ? `<p class="reason">${body.removalReason}</p>` : ""}
+          ${notes}
+          ${plot(body.layers || [], body.worstLayerZ)}
+          <dl>
+            ${listItem("Minimum wall", measures.minWallMm, " mm")}
+            ${listItem("5th-percentile wall", measures.p5WallMm, " mm")}
+            ${listItem("Throat", measures.throatMm, " mm")}
+            ${listItem("Peak plate area", measures.peakPlateAreaMm2, " mm²")}
+            ${listItem("Copies that fit", measures.copiesThatFit, "")}
+            ${listItem("Cure depth", measures.cureDepthMm, " mm")}
+            ${listItem("Exposure", measures.exposure, "")}
+            ${listItem("Early cure depth", measures.earlyCureDepthMm, " mm")}
+            ${listItem("Early exposure", measures.earlyExposure, "")}
+          </dl>`;
+      } catch (error) {
+        statusEl.textContent = "The score did not finish.";
+        result.innerHTML = `<div class="banner bad">${error.message}</div>`;
+      } finally {
+        scoreBtn.disabled = false;
+      }
+    });
+  </script>
+</body>
+</html>

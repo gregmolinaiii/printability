@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""Local page for a gyroid printability score.
+
+    python scripts/score_gui.py
+
+Opens a page on this machine. The STL is millimeters. The score is a decimal
+from -1 to +1. Negative is difficult and positive is easy.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import io
+import json
+import os
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+import trimesh
+
+import score
+
+PAGE = Path(__file__).with_name("score_gui.html").read_bytes()
+MAX_BODY = 200_000_000
+
+
+def _same_origin_write(headers) -> bool:
+    site = headers.get("Sec-Fetch-Site")
+    if site is not None:
+        return site in {"same-origin", "none"}
+    origin = headers.get("Origin")
+    return origin is not None and origin != "null"
+
+
+def _number(value, name: str, required: bool = True) -> float | None:
+    if value is None or value == "":
+        if required:
+            raise ValueError(f"{name} is required.")
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a number.") from exc
+    return number
+
+
+def _job_from_json(payload: dict) -> score.Job:
+    printer = payload.get("printer")
+    if printer not in score.PRINTERS:
+        raise ValueError("Choose Form 4 or Form 4L.")
+    axis = payload.get("axis", "z")
+    if axis not in {"x", "y", "z"}:
+        raise ValueError("Build axis must be x, y, or z.")
+    early_layers = int(_number(payload.get("earlyLayers"), "Early layers", required=False) or 0)
+    return score.Job(
+        printer=printer,
+        layer_mm=_number(payload.get("layerMm"), "Layer height"),
+        axis=axis,
+        copies=int(_number(payload.get("copies"), "Copy count")),
+        gap_mm=_number(payload.get("gapMm"), "Gap"),
+        raft=bool(payload.get("raft")),
+        ec=_number(payload.get("ec"), "Ec"),
+        dp_mm=_number(payload.get("dpMm"), "Dp"),
+        curve_c=_number(payload.get("curveC"), "Working-curve temperature"),
+        cure_ratio=_number(payload.get("cureRatio"), "Cure-depth ratio"),
+        vat_ml=_number(payload.get("vatMl"), "Vat volume"),
+        ambient_c=_number(payload.get("ambientC"), "Ambient temperature"),
+        resin_c=_number(payload.get("resinC"), "Resin temperature"),
+        early_layers=early_layers,
+        early_ratio=_number(payload.get("earlyRatio"), "Early cure-depth ratio", required=early_layers > 0),
+        viscosity_cp=_number(payload.get("viscosityCp"), "Viscosity", required=False),
+        humidity_pct=_number(payload.get("humidityPct"), "Humidity", required=False),
+    )
+
+
+def _mesh_from_payload(payload: dict) -> trimesh.Trimesh:
+    raw = payload.get("stlBase64")
+    if not raw:
+        raise ValueError("An STL file is required.")
+    try:
+        data = base64.b64decode(raw, validate=False)
+    except Exception as exc:
+        raise ValueError("The STL could not be read.") from exc
+    if len(data) < 84:
+        raise ValueError("The STL is empty.")
+    loaded = trimesh.load(io.BytesIO(data), file_type="stl")
+    if isinstance(loaded, trimesh.Scene):
+        meshes = [piece for piece in loaded.geometry.values() if isinstance(piece, trimesh.Trimesh)]
+        if not meshes:
+            raise ValueError("The STL has no triangles.")
+        loaded = trimesh.util.concatenate(meshes)
+    if not isinstance(loaded, trimesh.Trimesh):
+        raise ValueError("The STL has no triangles.")
+    return loaded
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "gyroid-printability"
+
+    def log_message(self, fmt: str, *args) -> None:
+        return
+
+    def do_GET(self) -> None:
+        if urlparse(self.path).path == "/":
+            self._bytes(200, "text/html; charset=utf-8", PAGE)
+            return
+        self._json(404, {"error": "Not found."})
+
+    def do_POST(self) -> None:
+        if not _same_origin_write(self.headers):
+            self._json(403, {"error": "This page only accepts requests from itself."})
+            return
+        if urlparse(self.path).path != "/api/score":
+            self._json(404, {"error": "Not found."})
+            return
+        try:
+            payload = self._read_json()
+            job = _job_from_json(payload)
+            mesh = _mesh_from_payload(payload)
+            report = score.score_mesh(mesh, job)
+        except ValueError as exc:
+            self._json(400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self._json(400, {"error": f"The score could not be computed. {exc}"})
+            return
+        self._json(200, score.report_dict(report))
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length", "0"))
+        if length <= 0:
+            raise ValueError("The request body is missing.")
+        if length > MAX_BODY:
+            raise ValueError("The request is over 200 MB.")
+        raw = self.rfile.read(length)
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Request body is not JSON.") from exc
+        if not isinstance(payload, dict):
+            raise ValueError("Request body is not an object.")
+        return payload
+
+    def _json(self, status: int, payload: dict) -> None:
+        data = json.dumps(payload).encode()
+        self._bytes(status, "application/json; charset=utf-8", data)
+
+    def _bytes(self, status: int, content_type: str, data: bytes) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+
+def make_server(host: str, port: int) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), Handler)
+
+
+def main(argv: list[str] | None = None) -> int:
+    hosted_port = os.environ.get("PORT")
+    parser = argparse.ArgumentParser(description="Open the gyroid printability score.")
+    parser.add_argument("--host", default="0.0.0.0" if hosted_port else "127.0.0.1")
+    parser.add_argument("--port", type=int, default=int(hosted_port) if hosted_port else 4731)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args(argv)
+    server = make_server(args.host, args.port)
+    url = f"http://127.0.0.1:{args.port}/"
+    print(f"Printability score at {url}")
+    if not args.no_browser and not hosted_port:
+        threading.Timer(0.4, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

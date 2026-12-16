@@ -1,0 +1,15 @@
+Gyroid printability score
+
+On a Mac, double-click is not set up. In Terminal:
+
+    cd "the folder that contains this file"
+    ./run.sh
+
+On Windows, double-click run.bat.
+
+Leave the window open. The browser opens to http://127.0.0.1:4731/
+
+Load an STL, fill the fields marked Required, and press Score.
+The print number and the removal number are separate.
+Negative is difficult. Positive is easy.
+Zero is a limit: the layer height, or a cure depth equal to that layer.
