@@ -83,6 +83,27 @@
     .reason { margin: 12px 0; }
     .banner { border-radius: 8px; padding: 10px 12px; margin: 8px 0; background: var(--warn-bg); color: var(--warn); }
     .banner.bad { background: var(--bad-bg); color: var(--bad); }
+    .progress {
+      height: 10px;
+      margin: 10px 0 4px;
+      border-radius: 99px;
+      background: #efeae0;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--teal);
+      border-radius: inherit;
+    }
+    .progress.waiting .progress-fill {
+      width: 35%;
+      animation: progress-slide 1.1s ease-in-out infinite;
+    }
+    @keyframes progress-slide {
+      0% { transform: translateX(-120%); }
+      100% { transform: translateX(320%); }
+    }
     svg { width: 100%; height: 220px; background: #fff; border: 1px solid var(--line); border-radius: 10px; }
     dl { display: grid; grid-template-columns: 150px 1fr; gap: 4px 12px; margin: 12px 0 0; }
     dt { color: var(--muted); }
@@ -110,7 +131,7 @@
         <fieldset>
           <legend>Geometry</legend>
           <label>STL file <span class="tag">Required</span><input name="stl" type="file" accept=".stl" required></label>
-          <p class="hint">Wall thickness and the throat are measured on the mesh.</p>
+          <p class="hint">Wall thickness and the throat are measured on the mesh. STL files can be up to 250 MB.</p>
         </fieldset>
 
         <fieldset>
@@ -186,6 +207,9 @@
       <section class="stage" aria-live="polite">
         <h2>Score</h2>
         <p class="status" id="status">Load an STL and score the job.</p>
+        <div class="progress" id="progress" hidden>
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
         <div id="result"></div>
       </section>
     </div>
@@ -255,9 +279,30 @@
       return value === "" ? null : Number(value);
     }
 
+    const MAX_FILE_BYTES = 250000000;
+    const progressEl = document.getElementById("progress");
+    const progressFill = document.getElementById("progress-fill");
+
+    function setProgress(fraction, status, waiting) {
+      progressEl.hidden = false;
+      progressEl.classList.toggle("waiting", Boolean(waiting));
+      progressFill.style.width = waiting ? "" : `${Math.max(0, Math.min(1, fraction)) * 100}%`;
+      if (status) statusEl.textContent = status;
+    }
+
+    function hideProgress() {
+      progressEl.hidden = true;
+      progressEl.classList.remove("waiting");
+      progressFill.style.width = "0%";
+    }
+
     function fileToBase64(file) {
       return new Promise((resolve, reject) => {
         const reader = new FileReader();
+        reader.onprogress = (event) => {
+          if (!event.lengthComputable) return;
+          setProgress(event.loaded / event.total * 0.15, "Reading the STL…");
+        };
         reader.onload = () => {
           const text = String(reader.result);
           resolve(text.slice(text.indexOf(",") + 1));
@@ -312,8 +357,14 @@
       const file = form.elements.stl.files[0];
       if (!file) return;
       scoreBtn.disabled = true;
-      statusEl.textContent = "Scoring the job…";
       result.innerHTML = "";
+      if (file.size > MAX_FILE_BYTES) {
+        statusEl.textContent = "The score did not finish.";
+        result.innerHTML = `<div class="banner bad">STL files can be up to 250 MB.</div>`;
+        scoreBtn.disabled = false;
+        return;
+      }
+      setProgress(0.02, "Reading the STL…");
       try {
         const stlBase64 = await fileToBase64(file);
         const payload = {
@@ -336,14 +387,42 @@
           resinC: Number(form.elements.resinC.value),
           humidityPct: blankNumber("humidityPct")
         };
+        setProgress(0.16, "Uploading the STL…", true);
         const response = await fetch("/api/score", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.error || "The score failed.");
+        const contentType = response.headers.get("content-type") || "";
+        if (contentType.includes("application/json")) {
+          const failed = await response.json();
+          throw new Error(failed.error || "The score failed.");
+        }
+        if (!response.ok || !response.body) throw new Error("The score failed.");
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let pending = "";
+        let body = null;
+        while (true) {
+          const step = await reader.read();
+          pending += decoder.decode(step.value || new Uint8Array(), { stream: !step.done });
+          let newline = pending.indexOf("\n");
+          while (newline >= 0) {
+            const line = pending.slice(0, newline).trim();
+            pending = pending.slice(newline + 1);
+            if (line) {
+              const message = JSON.parse(line);
+              if (message.error) throw new Error(message.error);
+              if (typeof message.progress === "number") setProgress(message.progress, message.status || "Scoring the job…");
+              if (message.report) body = message.report;
+            }
+            newline = pending.indexOf("\n");
+          }
+          if (step.done) break;
+        }
+        if (!body) throw new Error("The score failed.");
         statusEl.textContent = "Scored.";
+        hideProgress();
         const measures = body.measures || {};
         const notes = (body.notes || []).map((note) => `<div class="banner">${note}</div>`).join("");
         result.innerHTML = `
@@ -367,6 +446,7 @@
             ${listItem("Early exposure", measures.earlyExposure, "")}
           </dl>`;
       } catch (error) {
+        hideProgress();
         statusEl.textContent = "The score did not finish.";
         result.innerHTML = `<div class="banner bad">${error.message}</div>`;
       } finally {

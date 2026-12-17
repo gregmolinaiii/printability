@@ -25,7 +25,9 @@ import trimesh
 import score
 
 PAGE = Path(__file__).with_name("score_gui.html").read_bytes()
-MAX_BODY = 200_000_000
+# An STL up to 250 MB. The POST body is that file in base64, plus the job JSON.
+MAX_FILE_BYTES = 250_000_000
+MAX_BODY = ((MAX_FILE_BYTES + 2) // 3) * 4 + 2_000_000
 
 
 def _same_origin_write(headers) -> bool:
@@ -87,6 +89,8 @@ def _mesh_from_payload(payload: dict) -> trimesh.Trimesh:
         raise ValueError("The STL could not be read.") from exc
     if len(data) < 84:
         raise ValueError("The STL is empty.")
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("STL files can be up to 250 MB.")
     loaded = trimesh.load(io.BytesIO(data), file_type="stl")
     if isinstance(loaded, trimesh.Scene):
         meshes = [piece for piece in loaded.geometry.values() if isinstance(piece, trimesh.Trimesh)]
@@ -98,7 +102,46 @@ def _mesh_from_payload(payload: dict) -> trimesh.Trimesh:
     return loaded
 
 
+class _MovingStatus:
+    """Keep the bar moving between the stages the scorer reports."""
+
+    def __init__(self, emit):
+        self._emit = emit
+        self._fraction = 0.0
+        self._status = "Starting the score"
+        self._ceiling = 0.08
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._creep, daemon=True)
+        self._thread.start()
+
+    def __call__(self, fraction: float, status: str) -> None:
+        with self._lock:
+            self._fraction = max(self._fraction, float(fraction))
+            self._status = status
+            self._ceiling = min(0.97, max(self._ceiling, self._fraction + 0.18))
+            current, text = self._fraction, self._status
+        self._emit(current, text)
+
+    def _creep(self) -> None:
+        while not self._stop.wait(0.4):
+            with self._lock:
+                if self._fraction >= self._ceiling - 0.004:
+                    continue
+                self._fraction += (self._ceiling - self._fraction) * 0.12
+                current, text = self._fraction, self._status
+            self._emit(current, text)
+
+    def close(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=1)
+
+
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 answers Expect: 100-continue. Chrome sends that header for a
+    # large STL and will not upload the file until the 100 arrives. HTTP/1.0
+    # never sends it, and the browser reports "failed to fetch".
+    protocol_version = "HTTP/1.1"
     server_version = "gyroid-printability"
 
     def log_message(self, fmt: str, *args) -> None:
@@ -120,22 +163,36 @@ class Handler(BaseHTTPRequestHandler):
         try:
             payload = self._read_json()
             job = _job_from_json(payload)
-            mesh = _mesh_from_payload(payload)
-            report = score.score_mesh(mesh, job)
         except ValueError as exc:
             self._json(400, {"error": str(exc)})
             return
         except Exception as exc:
             self._json(400, {"error": f"The score could not be computed. {exc}"})
             return
-        self._json(200, score.report_dict(report))
+        self._start_stream()
+        try:
+            self._progress(0.02, "Reading the STL")
+            mesh = _mesh_from_payload(payload)
+            bar = _MovingStatus(self._progress)
+            try:
+                report = score.score_mesh(mesh, job, bar)
+            finally:
+                bar.close()
+            self._progress(1.0, "Scored.")
+            self._chunk({"progress": 1.0, "status": "Scored.", "report": score.report_dict(report)})
+        except ValueError as exc:
+            self._chunk({"error": str(exc)})
+        except Exception as exc:
+            self._chunk({"error": f"The score could not be computed. {exc}"})
+        finally:
+            self._end_stream()
 
     def _read_json(self) -> dict:
         length = int(self.headers.get("Content-Length", "0"))
         if length <= 0:
             raise ValueError("The request body is missing.")
         if length > MAX_BODY:
-            raise ValueError("The request is over 200 MB.")
+            raise ValueError("STL files can be up to 250 MB.")
         raw = self.rfile.read(length)
         try:
             payload = json.loads(raw)
@@ -144,6 +201,31 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(payload, dict):
             raise ValueError("Request body is not an object.")
         return payload
+
+    def _start_stream(self) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self._stream_lock = threading.Lock()
+
+    def _chunk(self, payload: dict) -> None:
+        data = (json.dumps(payload) + "\n").encode()
+        frame = f"{len(data):X}\r\n".encode() + data + b"\r\n"
+        with self._stream_lock:
+            self.wfile.write(frame)
+            self.wfile.flush()
+
+    def _progress(self, fraction: float, status: str) -> None:
+        self._chunk({"progress": round(float(fraction), 4), "status": status})
+
+    def _end_stream(self) -> None:
+        with self._stream_lock:
+            self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
 
     def _json(self, status: int, payload: dict) -> None:
         data = json.dumps(payload).encode()
