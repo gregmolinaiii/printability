@@ -245,34 +245,125 @@ def pack_copies(
     return requested, best
 
 
-def _ray_distances(origins: np.ndarray, directions: np.ndarray, tris: np.ndarray) -> np.ndarray:
+class _TriangleBVH:
+    """Bounding-volume tree over triangles.
+
+    The hit test is the same Möller–Trumbore rule as a direct test of every
+    triangle: barycentric u, v inside the triangle and distance t > 1e-6.
+    The tree only skips triangles a ray cannot reach.
+    """
+
+    _LEAF = 24
+
+    def __init__(self, tris: np.ndarray):
+        self.tris = np.ascontiguousarray(tris, dtype=np.float64)
+        count = len(self.tris)
+        self.tri_min = self.tris.min(axis=1)
+        self.tri_max = self.tris.max(axis=1)
+        centroids = (self.tri_min + self.tri_max) * 0.5
+        self.bmin: list[np.ndarray] = []
+        self.bmax: list[np.ndarray] = []
+        self.left: list[int] = []
+        self.right: list[int] = []
+        self.leaf_start: list[int] = []
+        self.leaf_count: list[int] = []
+        self.indices = np.empty(count, dtype=np.int32)
+        self._cursor = 0
+        self._build(np.arange(count, dtype=np.int32), centroids)
+
+    def _build(self, order: np.ndarray, centroids: np.ndarray) -> int:
+        index = len(self.bmin)
+        self.bmin.append(self.tri_min[order].min(axis=0))
+        self.bmax.append(self.tri_max[order].max(axis=0))
+        self.left.append(-1)
+        self.right.append(-1)
+        self.leaf_start.append(0)
+        self.leaf_count.append(0)
+        if len(order) <= self._LEAF:
+            self.leaf_start[index] = self._cursor
+            self.leaf_count[index] = len(order)
+            self.indices[self._cursor : self._cursor + len(order)] = order
+            self._cursor += len(order)
+            return index
+        axis = int(np.argmax(self.bmax[index] - self.bmin[index]))
+        keys = centroids[order, axis]
+        mid = len(order) // 2
+        part = np.argpartition(keys, mid)
+        self.left[index] = self._build(order[part[:mid]], centroids)
+        self.right[index] = self._build(order[part[mid:]], centroids)
+        return index
+
+    def _reaches(self, index: int, origin: np.ndarray, direction: np.ndarray, best: float) -> bool:
+        enter = -1e300
+        leave = best
+        bmin = self.bmin[index]
+        bmax = self.bmax[index]
+        for axis in range(3):
+            if abs(direction[axis]) < 1e-15:
+                if origin[axis] < bmin[axis] or origin[axis] > bmax[axis]:
+                    return False
+                continue
+            inv = 1.0 / direction[axis]
+            near = (bmin[axis] - origin[axis]) * inv
+            far = (bmax[axis] - origin[axis]) * inv
+            if near > far:
+                near, far = far, near
+            if near > enter:
+                enter = near
+            if far < leave:
+                leave = far
+            if enter > leave:
+                return False
+        return leave >= 1e-6
+
+    def nearest(self, origin: np.ndarray, direction: np.ndarray) -> float:
+        best = math.inf
+        stack = [0]
+        while stack:
+            index = stack.pop()
+            if not self._reaches(index, origin, direction, best):
+                continue
+            left = self.left[index]
+            if left < 0:
+                best = self._leaf_hit(index, origin, direction, best)
+                continue
+            stack.append(left)
+            stack.append(self.right[index])
+        return best
+
+    def _leaf_hit(self, index: int, origin: np.ndarray, direction: np.ndarray, best: float) -> float:
+        start = self.leaf_start[index]
+        chosen = self.indices[start : start + self.leaf_count[index]]
+        tri = self.tris[chosen]
+        edge1 = tri[:, 1] - tri[:, 0]
+        edge2 = tri[:, 2] - tri[:, 0]
+        cross = np.cross(direction, edge2)
+        area = np.einsum("ij,ij->i", cross, edge1)
+        valid = np.abs(area) > 1e-8
+        scale = np.zeros_like(area)
+        scale[valid] = 1.0 / area[valid]
+        offset = origin - tri[:, 0]
+        bary_u = scale * np.einsum("ij,ij->i", offset, cross)
+        moment = np.cross(offset, edge1)
+        bary_v = scale * np.einsum("j,ij->i", direction, moment)
+        distance = scale * np.einsum("ij,ij->i", edge2, moment)
+        hit = valid & (bary_u >= 0) & (bary_v >= 0) & (bary_u + bary_v <= 1) & (distance > 1e-6)
+        if not np.any(hit):
+            return best
+        return float(min(best, distance[hit].min()))
+
+
+def _ray_distances(origins: np.ndarray, directions: np.ndarray, tris: np.ndarray, progress=None) -> np.ndarray:
     """First hit distance along each ray. np.inf when the ray misses."""
     distances = np.full(len(origins), np.inf)
     if len(origins) == 0 or len(tris) == 0:
         return distances
-    v0 = tris[:, 0]
-    v1 = tris[:, 1]
-    v2 = tris[:, 2]
-    edge1 = v1 - v0
-    edge2 = v2 - v0
-    chunk = 24
-    for start in range(0, len(origins), chunk):
-        stop = min(start + chunk, len(origins))
-        origin = origins[start:stop][:, None, :]
-        direction = directions[start:stop][:, None, :]
-        h = np.cross(direction, edge2[None, :, :])
-        a = np.einsum("mni,ni->mn", h, edge1)
-        valid = np.abs(a) > 1e-8
-        f = np.zeros_like(a)
-        f[valid] = 1.0 / a[valid]
-        s = origin - v0[None, :, :]
-        u = f * np.einsum("mni,mni->mn", s, h)
-        q = np.cross(s, edge1[None, :, :])
-        v = f * np.einsum("mni,mni->mn", direction, q)
-        t = f * np.einsum("mni,mni->mn", edge2[None, :, :], q)
-        hit = valid & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 1e-6)
-        t = np.where(hit, t, np.inf)
-        distances[start:stop] = t.min(axis=1)
+    tree = _TriangleBVH(tris)
+    total = len(origins)
+    for index, (origin, direction) in enumerate(zip(origins, directions)):
+        distances[index] = tree.nearest(np.asarray(origin, dtype=np.float64), np.asarray(direction, dtype=np.float64))
+        if progress is not None and (index % 200 == 199 or index + 1 == total):
+            _report_progress(progress, 0.12 + 0.32 * (index + 1) / total, "Measuring wall thickness")
     return distances
 
 
@@ -387,6 +478,7 @@ def _slice_layers(
     lift: float,
     size_x: float,
     size_y: float,
+    progress=None,
 ) -> tuple[np.ndarray, list[int]]:
     cells = 160
     empty_areas = np.zeros(len(zs))
@@ -418,6 +510,12 @@ def _slice_layers(
                     count += 1
         islands.append(count)
         previous = mask
+        if progress is not None and len(zs):
+            _report_progress(
+                progress,
+                0.72 + 0.24 * (len(areas) / len(zs)),
+                f"Slicing layer {len(areas)} of {len(zs)}",
+            )
     return np.array(areas), islands
 
 
@@ -450,7 +548,12 @@ def _removal_on_plate(first_area: float, next_area: float, broaden: float) -> tu
     return score, detail
 
 
-def score_mesh(mesh: trimesh.Trimesh, job: Job) -> ScoreReport:
+def _report_progress(progress, fraction: float, status: str) -> None:
+    if progress is not None:
+        progress(float(fraction), status)
+
+
+def score_mesh(mesh: trimesh.Trimesh, job: Job, progress=None) -> ScoreReport:
     printer = PRINTERS.get(job.printer)
     if printer is None:
         raise ValueError("Printer must be Form 4 or Form 4L.")
@@ -525,6 +628,7 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job) -> ScoreReport:
     lift = job.layer_mm if job.raft else 0.0
     part_early_layers = max(0, job.early_layers - (1 if job.raft else 0))
     early_height = lift + part_early_layers * job.layer_mm if part_early_layers else 0.0
+    _report_progress(progress, 0.06, "Seating the part on the platform")
     placed = orient_mesh(mesh, job.axis, lift)
     if placed.volume < 0 and placed.is_watertight:
         placed.invert()
@@ -534,7 +638,9 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job) -> ScoreReport:
     size_z = float(placed.bounds[1, 2])
     fits, copies_fit = pack_copies(job.copies, size_x, size_y, size_z, job.gap_mm, printer.build_mm)
 
-    samples = _thickness_samples(placed, body_overcure, early_overcure, early_height)
+    _report_progress(progress, 0.12, "Measuring wall thickness")
+    samples = _thickness_samples(placed, body_overcure, early_overcure, early_height, progress)
+    _report_progress(progress, 0.46, "Measuring the narrowest channel")
     throat = mesh_throat_mm(
         placed,
         max(job.layer_mm, printer.pixel_mm),
@@ -628,7 +734,8 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job) -> ScoreReport:
             f"The curve uses every {stride} layers ({len(zs)} points) so the job stays computable."
         )
 
-    part_areas, raw_islands = _slice_layers(placed, zs, job.raft, lift, size_x, size_y)
+    _report_progress(progress, 0.72, "Slicing layers")
+    part_areas, raw_islands = _slice_layers(placed, zs, job.raft, lift, size_x, size_y, progress)
     areas = [float(area) * job.copies for area in part_areas]
     island_counts = [count * job.copies for count in raw_islands]
 
@@ -720,6 +827,7 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job) -> ScoreReport:
         "tankCoverage": round(coverage, 4),
         "layerStride": stride,
     }
+    _report_progress(progress, 0.98, "Combining the score")
     if down_fraction > 0:
         notes.append(
             f"{down_fraction:.0%} of the area faces down. The longest of those spans is about {span:.2f} mm. "
@@ -742,6 +850,7 @@ def _thickness_samples(
     body_overcure_mm: float,
     early_overcure_mm: float,
     early_height_mm: float,
+    progress=None,
 ) -> np.ndarray:
     faces = len(mesh.faces)
     if faces == 0:
@@ -757,7 +866,7 @@ def _thickness_samples(
     edges = mesh.edges_unique_length
     epsilon = float(np.median(edges) * 0.05) if len(edges) else 1e-3
     start = origins - normals * epsilon
-    distance = _ray_distances(start, -normals, mesh.vertices[mesh.faces])
+    distance = _ray_distances(start, -normals, mesh.vertices[mesh.faces], progress)
     keep = np.isfinite(distance)
     if not np.any(keep):
         return np.array([])

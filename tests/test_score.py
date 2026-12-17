@@ -2,16 +2,21 @@
 
 from __future__ import annotations
 
+import base64
 import math
+import socket
 import sys
+import threading
 import unittest
 from pathlib import Path
 
+import numpy as np
 import trimesh
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
 import score  # noqa: E402
+import score_gui  # noqa: E402
 
 
 def job(**overrides) -> score.Job:
@@ -214,6 +219,127 @@ class ScaleTests(unittest.TestCase):
         report = score.score_mesh(box(), job(ambient_c=30))
         self.assertGreater(report.print_score, -1.0)
         self.assertTrue(any("18" in note for note in report.notes))
+
+    def test_progress_updates_do_not_change_the_score(self):
+        seen = []
+        plain = score.score_mesh(box(), job())
+        reported = score.score_mesh(box(), job(), progress=lambda fraction, status: seen.append((fraction, status)))
+        self.assertEqual(plain.print_score, reported.print_score)
+        self.assertEqual(plain.removal_score, reported.removal_score)
+        self.assertGreater(len(seen), 2)
+        self.assertLess(seen[0][0], seen[-1][0])
+
+    def test_wall_rays_match_a_direct_triangle_test(self):
+        mesh = trimesh.creation.icosphere(subdivisions=2, radius=4.0)
+        origins = mesh.triangles_center[:12]
+        directions = -mesh.face_normals[:12]
+        direct = _direct_ray_distances(origins, directions, mesh.vertices[mesh.faces])
+        fast = score._ray_distances(origins, directions, mesh.vertices[mesh.faces])
+        np.testing.assert_allclose(fast, direct, rtol=1e-6, atol=1e-6)
+
+
+def _direct_ray_distances(origins, directions, tris):
+    """Every triangle, same hit rule the scorer used before the bounding tree."""
+    distances = np.full(len(origins), np.inf)
+    edge1 = tris[:, 1] - tris[:, 0]
+    edge2 = tris[:, 2] - tris[:, 0]
+    for index, (origin, direction) in enumerate(zip(origins, directions)):
+        cross = np.cross(direction, edge2)
+        area = np.einsum("ij,ij->i", cross, edge1)
+        valid = np.abs(area) > 1e-8
+        scale = np.zeros_like(area)
+        scale[valid] = 1.0 / area[valid]
+        offset = origin - tris[:, 0]
+        bary_u = scale * np.einsum("ij,ij->i", offset, cross)
+        moment = np.cross(offset, edge1)
+        bary_v = scale * np.einsum("j,ij->i", direction, moment)
+        distance = scale * np.einsum("ij,ij->i", edge2, moment)
+        hit = valid & (bary_u >= 0) & (bary_v >= 0) & (bary_u + bary_v <= 1) & (distance > 1e-6)
+        if np.any(hit):
+            distances[index] = distance[hit].min()
+    return distances
+
+
+class UploadTests(unittest.TestCase):
+    def test_stl_files_can_be_up_to_250_mb(self):
+        self.assertEqual(score_gui.MAX_FILE_BYTES, 250_000_000)
+        encoded_limit = ((score_gui.MAX_FILE_BYTES + 2) // 3) * 4
+        self.assertGreater(score_gui.MAX_BODY, encoded_limit)
+        original = score_gui.MAX_FILE_BYTES
+        score_gui.MAX_FILE_BYTES = 80
+        try:
+            payload = {"stlBase64": base64.b64encode(b"x" * 120).decode()}
+            with self.assertRaises(ValueError) as caught:
+                score_gui._mesh_from_payload(payload)
+            self.assertIn("250 MB", str(caught.exception))
+        finally:
+            score_gui.MAX_FILE_BYTES = original
+
+    def test_large_upload_gets_100_continue_and_a_score(self):
+        server = score_gui.make_server("127.0.0.1", 0)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            mesh = box((10, 8, 2))
+            raw = mesh.export(file_type="stl")
+            body = json_body(raw)
+            header = (
+                "POST /api/score HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                f"Origin: http://127.0.0.1:{port}\r\n"
+                f"Content-Length: {len(body)}\r\n"
+                "Expect: 100-continue\r\n"
+                "Connection: close\r\n"
+                "\r\n"
+            )
+            connection = socket.create_connection(("127.0.0.1", port), timeout=30)
+            connection.sendall(header.encode())
+            connection.settimeout(5)
+            continued = connection.recv(64)
+            self.assertTrue(continued.startswith(b"HTTP/1.1 100"), continued)
+            connection.sendall(body)
+            chunks = [continued]
+            connection.settimeout(30)
+            while True:
+                piece = connection.recv(65536)
+                if not piece:
+                    break
+                chunks.append(piece)
+            text = b"".join(chunks).decode()
+            connection.close()
+            self.assertIn("printScore", text)
+            self.assertIn("Scored.", text)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+def json_body(stl_bytes: bytes) -> bytes:
+    import json
+
+    payload = {
+        "stlBase64": base64.b64encode(stl_bytes).decode(),
+        "printer": "form4",
+        "layerMm": 0.05,
+        "axis": "z",
+        "copies": 1,
+        "gapMm": 5,
+        "raft": False,
+        "earlyLayers": 0,
+        "earlyRatio": None,
+        "ec": 10,
+        "dpMm": 0.08,
+        "curveC": 25,
+        "cureRatio": 1,
+        "vatMl": 400,
+        "ambientC": 22,
+        "resinC": 25,
+        "viscosityCp": None,
+        "humidityPct": None,
+    }
+    return json.dumps(payload).encode()
 
 
 if __name__ == "__main__":
