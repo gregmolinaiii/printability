@@ -70,6 +70,7 @@ class Job:
     early_ratio: float | None = None
     viscosity_cp: float | None = None
     humidity_pct: float | None = None
+    scale: float = 1.0
 
 
 @dataclass
@@ -571,6 +572,8 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job, progress=None) -> ScoreReport:
         raise ValueError("Early layer count cannot be negative.")
     if job.early_layers > 0 and (job.early_ratio is None or job.early_ratio <= 0):
         raise ValueError("Early layers need a cure-depth ratio.")
+    if job.scale <= 0:
+        raise ValueError("Scale factor must be positive.")
     if len(mesh.faces) == 0 or len(mesh.vertices) == 0:
         return ScoreReport(
             print_score=-1.0,
@@ -629,7 +632,9 @@ def score_mesh(mesh: trimesh.Trimesh, job: Job, progress=None) -> ScoreReport:
     part_early_layers = max(0, job.early_layers - (1 if job.raft else 0))
     early_height = lift + part_early_layers * job.layer_mm if part_early_layers else 0.0
     _report_progress(progress, 0.06, "Seating the part on the platform")
-    placed = orient_mesh(mesh, job.axis, lift)
+    scaled = mesh.copy()
+    scaled.apply_scale(job.scale)
+    placed = orient_mesh(scaled, job.axis, lift)
     if placed.volume < 0 and placed.is_watertight:
         placed.invert()
     extents = placed.extents

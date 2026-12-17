@@ -131,7 +131,8 @@
         <fieldset>
           <legend>Geometry</legend>
           <label>STL file <span class="tag">Required</span><input name="stl" type="file" accept=".stl" required></label>
-          <p class="hint">Wall thickness and the throat are measured on the mesh. STL files can be up to 250 MB.</p>
+          <label>Scale factor <span class="tag">Required</span><input name="scale" type="number" min="0.000001" step="any" value="1" required></label>
+          <p class="hint">1 means the file is already in millimeters. The mesh is multiplied by this factor before it is seated. STL files can be up to 250 MB.</p>
         </fieldset>
 
         <fieldset>
@@ -385,7 +386,8 @@
           vatMl: Number(form.elements.vatMl.value),
           ambientC: Number(form.elements.ambientC.value),
           resinC: Number(form.elements.resinC.value),
-          humidityPct: blankNumber("humidityPct")
+          humidityPct: blankNumber("humidityPct"),
+          scale: Number(form.elements.scale.value)
         };
         setProgress(0.16, "Uploading the STL…", true);
         const response = await fetch("/api/score", {

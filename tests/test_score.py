@@ -38,6 +38,7 @@ def job(**overrides) -> score.Job:
         early_ratio=None,
         viscosity_cp=None,
         humidity_pct=None,
+        scale=1.0,
     )
     values.update(overrides)
     return score.Job(**values)
@@ -229,6 +230,16 @@ class ScaleTests(unittest.TestCase):
         self.assertGreater(len(seen), 2)
         self.assertLess(seen[0][0], seen[-1][0])
 
+    def test_scale_two_doubles_the_wall_and_octuples_the_volume(self):
+        plain = score.score_mesh(box((10, 8, 2)), job(scale=1))
+        doubled = score.score_mesh(box((10, 8, 2)), job(scale=2))
+        self.assertAlmostEqual(doubled.measures["p5WallMm"], plain.measures["p5WallMm"] * 2, places=3)
+        self.assertAlmostEqual(doubled.measures["solidMl"], plain.measures["solidMl"] * 8, places=4)
+        with self.assertRaises(ValueError):
+            score.score_mesh(box(), job(scale=0))
+        with self.assertRaises(ValueError):
+            score.score_mesh(box(), job(scale=-2))
+
     def test_wall_rays_match_a_direct_triangle_test(self):
         mesh = trimesh.creation.icosphere(subdivisions=2, radius=4.0)
         origins = mesh.triangles_center[:12]
@@ -338,6 +349,7 @@ def json_body(stl_bytes: bytes) -> bytes:
         "resinC": 25,
         "viscosityCp": None,
         "humidityPct": None,
+        "scale": 1,
     }
     return json.dumps(payload).encode()
 
