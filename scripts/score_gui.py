@@ -76,6 +76,7 @@ def _job_from_json(payload: dict) -> score.Job:
         early_ratio=_number(payload.get("earlyRatio"), "Early cure-depth ratio", required=early_layers > 0),
         viscosity_cp=_number(payload.get("viscosityCp"), "Viscosity", required=False),
         humidity_pct=_number(payload.get("humidityPct"), "Humidity", required=False),
+        scale=_number(payload.get("scale"), "Scale factor"),
     )
 
 
